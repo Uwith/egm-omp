@@ -1,0 +1,108 @@
+name: Sync Upstream EGM
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force sync even if .upstream-sha matches upstream HEAD"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check upstream Issue #186 (omp support)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          url = "https://api.github.com/repos/google/elephant-goldfish-model/issues/186"
+          req = urllib.request.Request(
+              url,
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "egm-omp-sync",
+                  **(
+                      {"Authorization": f"Bearer {os.environ['GH_TOKEN']}"}
+                      if os.environ.get("GH_TOKEN")
+                      else {}
+                  ),
+              },
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+          except Exception as exc:
+              print(f"::notice::Could not query upstream Issue #186: {exc}")
+              raise SystemExit(0)
+
+          state = data.get("state")
+          html_url = data.get("html_url", url)
+          print(f"Upstream Issue #186 state: {state}")
+          if state == "closed":
+              msg = "上游可能已合入官方 omp 支持，请评估是否退役本仓"
+              print(f"::warning::{msg} ({html_url})")
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write(
+                          f"> [!WARNING]\n"
+                          f"> **{msg}**\n"
+                          f"> Upstream Issue #186 is `closed`: {html_url}\n\n"
+                      )
+          PY
+
+      - name: Sync and patch from upstream
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ inputs.force }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python3 scripts/sync_and_patch.py $FORCE_FLAG --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate repository structure
+        run: python3 scripts/validate.py
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Commit and push if changed
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          FULL_SHA="$(tr -d '[:space:]' < .upstream-sha)"
+          SHORT_SHA="${FULL_SHA:0:7}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit \
+            -m "sync: update from google/elephant-goldfish-model@${SHORT_SHA}" \
+            -m "Upstream: https://github.com/google/elephant-goldfish-model/commit/${FULL_SHA}"
+          git push
